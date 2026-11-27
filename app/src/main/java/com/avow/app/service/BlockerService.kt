@@ -148,6 +148,7 @@ class BlockerService : AccessibilityService() {
     @Volatile private var temporaryLockoutEndTime = 0L
     @Volatile private var doomscrollTrackerSeeded = false
     @Volatile private var lastOverlayLaunchMs = 0L
+    @Volatile private var lastAuxWindowScanMs = 0L
     private var doomscrollTicksSinceFlush = 0
     // Our own app label, used to scope the Settings intercept to screens about aVow. Defaults to
     // "aVow" so unit tests (which don't run onCreate) don't depend on resources.
@@ -462,7 +463,13 @@ class BlockerService : AccessibilityService() {
             // bounded, self-lifting consequence that applies to every block type (quiet hours, usage,
             // doomscroll), not just doomscroll. Runs before the enforcement-active return so a
             // doomscroll-only shield (no vow) still catches it; gated to window-state changes.
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val nowAuxMs = SystemClock.elapsedRealtime()
+            val shouldScanAux = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+                    (isEnforcementActive || doomscrollShieldEnabled) &&
+                    nowAuxMs - lastAuxWindowScanMs >= 300L)
+            if (shouldScanAux) {
+                lastAuxWindowScanMs = nowAuxMs
                 val evadingPkg = restrictedPackageInAuxWindow()
                 if (evadingPkg != null) {
                     respondToEvasion(evadingPkg)
@@ -724,6 +731,20 @@ class BlockerService : AccessibilityService() {
      * NOTE: not fully device-verified — getWindows()/PiP/split reporting varies by OEM. Fail-soft
      * (any error yields null, i.e. no false lockout).
      */
+    private fun isFreeformPopupWindow(w: AccessibilityWindowInfo): Boolean {
+        return try {
+            val dm = resources?.displayMetrics ?: return false
+            if (dm.widthPixels <= 0 || dm.heightPixels <= 0) return false
+            val rect = android.graphics.Rect()
+            w.getBoundsInScreen(rect)
+            val widthRatio = rect.width().toFloat() / dm.widthPixels.toFloat()
+            val heightRatio = rect.height().toFloat() / dm.heightPixels.toFloat()
+            rect.width() > 0 && rect.height() > 0 && (widthRatio < 0.85f && heightRatio < 0.85f)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun restrictedPackageInAuxWindow(): String? {
         if (!isEnforcementActive && !doomscrollShieldEnabled) return null
         val wins = try { windows } catch (e: Throwable) { return null } ?: return null
@@ -736,9 +757,10 @@ class BlockerService : AccessibilityService() {
         for (w in wins) {
             val inPip = try { w.isInPictureInPictureMode } catch (e: Throwable) { false }
             val isApp = try { w.type == AccessibilityWindowInfo.TYPE_APPLICATION } catch (e: Throwable) { false }
-            // Only the evading windows: a PiP pop-out, or a split-screen pane. Plain fullscreen apps
-            // are already covered by the normal foreground checks.
-            if (!inPip && !(splitScreen && isApp)) continue
+            val isPopup = isApp && isFreeformPopupWindow(w)
+            // Catch PiP pop-outs, Samsung Pop-up freeform windows, and any split-screen pane
+            // (including the focused pane, since One UI can keep currentForegroundPackage on it).
+            if (!inPip && !isPopup && !(splitScreen && isApp)) continue
             val root = try { w.root } catch (e: Throwable) { null } ?: continue
             val pkg = try {
                 root.packageName?.toString()
@@ -746,9 +768,6 @@ class BlockerService : AccessibilityService() {
                 try { root.recycle() } catch (_: Throwable) {}
             }
             if (pkg.isNullOrEmpty()) continue
-            // The tracked foreground app is handled by the normal path; only flag it here when it's
-            // truly evading — a PiP window (never the foreground) or a *second* split-screen pane.
-            if (!inPip && pkg == currentForegroundPackage) continue
             if (isBinaryRestrictedNow(pkg)) return pkg
         }
         return null
@@ -805,6 +824,7 @@ class BlockerService : AccessibilityService() {
             scheduleEvasionRelease(endTime)
         }
 
+        performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
         triggerLockoutOverlay()
     }
 
