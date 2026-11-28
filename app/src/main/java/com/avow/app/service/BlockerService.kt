@@ -533,23 +533,9 @@ class BlockerService : AccessibilityService() {
             }
 
             // 4. Usage limit block check (if limits updated/active and already exceeded)
-            if (usageLimitsUpdated && isCurrentlyRestrictedForUsage()) {
-                val limitVal = allowedValue.toDoubleOrNull() ?: 0.0
-                val limitMs = if (allowedUnit.equals("hours", ignoreCase = true) || allowedUnit.equals("hour", ignoreCase = true)) {
-                    (limitVal * 3600.0 * 1000.0).toLong()
-                } else {
-                    (limitVal * 60.0 * 1000.0).toLong()
-                }
-                
-                val isExceeded = if (isCollectiveLimit) {
-                    packageUsageCache.values.sum() >= limitMs
-                } else {
-                    (packageUsageCache[currentForegroundPackage] ?: 0L) >= limitMs
-                }
-                if (isExceeded) {
-                    triggerBlackoutOverlay("USAGE LIMIT")
-                    return
-                }
+            if (isUsageLimitExhaustedFor(currentForegroundPackage)) {
+                triggerBlackoutOverlay("USAGE LIMIT")
+                return
             }
         } catch (e: Throwable) {
             Log.e(TAG, "Uncaught exception in accessibility event receiver, safely recovered.", e)
@@ -692,14 +678,31 @@ class BlockerService : AccessibilityService() {
         return doomscrollTargetApps.contains(pkgName)
     }
 
+    /** True if [pkg] is under an active usage limit whose budget has already been exhausted. */
+    private fun isUsageLimitExhaustedFor(pkg: String): Boolean {
+        if (!usageLimitsUpdated || !isEnforcementActive || pkg.isEmpty()) return false
+        if (!isRestrictedAppPackage(pkg) && !isBrowserWithSpecificDomain(pkg)) return false
+        val limitVal = allowedValue.toDoubleOrNull() ?: 0.0
+        val limitMs = if (allowedUnit.equals("hours", ignoreCase = true) || allowedUnit.equals("hour", ignoreCase = true)) {
+            (limitVal * 3600.0 * 1000.0).toLong()
+        } else {
+            (limitVal * 60.0 * 1000.0).toLong()
+        }
+        return if (isCollectiveLimit) {
+            packageUsageCache.values.sum() >= limitMs
+        } else {
+            (packageUsageCache[pkg] ?: 0L) >= limitMs
+        }
+    }
+
     /**
      * True if [pkg] is under an active *binary* (window-based) restriction right now — an enabled
-     * scheduled block inside its window, or the doomscroll shield inside its window. These are the
-     * blocks that are simply on/off by time, so a target caught evading them via a pop-out/split
-     * window is unambiguously cheating. Usage limits are deliberately excluded: they're metered, and
-     * an aux window we can't meter shouldn't hard-lock a user who may still be under their budget.
+     * scheduled block inside its window, the doomscroll shield inside its window, or an already
+     * exhausted usage limit. Usage limits with remaining budget stay excluded so an aux window
+     * doesn't hard-lock a user who is still under their allowance.
      */
     private fun isBinaryRestrictedNow(pkg: String): Boolean {
+        if (isUsageLimitExhaustedFor(pkg)) return true
         if (isEnforcementActive) {
             for (block in vowBlocks) {
                 if (block.isEnabled &&
